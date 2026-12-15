@@ -115,7 +115,7 @@ If `createdb` is not available, use `psql`:
 ```bash
 psql -U postgres -c "CREATE DATABASE repair_db;"
 ```
-Tables are created automatically when the backend starts (`Base.metadata.create_all`).
+Tables are managed by Alembic migrations; the backend no longer creates them automatically on startup.
 
 ### 2. Backend
 ```bash
@@ -129,6 +129,16 @@ Open `.env` and set `DATABASE_URL` for your PostgreSQL user/password and a rando
 ```bash
 python -c "import secrets; print(secrets.token_hex(32))"
 ```
+Apply the database migrations:
+```bash
+alembic upgrade head
+```
+If the database already contains tables from before Alembic and its schema matches the initial migration, mark it as current instead of applying the initial migration:
+```bash
+alembic stamp head
+```
+Use `stamp head` only for a legacy database that is already aligned with the migration; new databases should be created with `alembic upgrade head`.
+
 Start the API:
 ```bash
 uvicorn main:app --reload --port 8000
