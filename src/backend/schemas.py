@@ -1,6 +1,8 @@
-from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
+from datetime import date, datetime
 
-from models import UserRole
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+from models import ProjectStatus, UserRole, WorkType
 
 PASSWORD_MIN_LENGTH = 8
 
@@ -35,3 +37,43 @@ class UserResponse(BaseModel):
     id: int
     email: EmailStr
     role: UserRole
+
+
+class ProjectCreate(BaseModel):
+    title: str = Field(min_length=1)
+    address: str = Field(min_length=1)
+    area: float = Field(gt=0)
+    work_type: WorkType
+    start_date: date
+    material_budget: float = Field(ge=0)
+
+
+class ProjectUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1)
+    address: str | None = Field(default=None, min_length=1)
+    area: float | None = Field(default=None, gt=0)
+    work_type: WorkType | None = None
+    start_date: date | None = None
+    material_budget: float | None = Field(default=None, ge=0)
+    status: ProjectStatus | None = None
+
+
+class ProjectResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    address: str
+    area: float
+    work_type: WorkType
+    start_date: date
+    material_budget: float
+    invite_code: str | None
+    status: ProjectStatus
+    builder_id: int | None
+    client_id: int | None
+    created_at: datetime | None
+
+
+class InviteCodeResponse(BaseModel):
+    invite_code: str

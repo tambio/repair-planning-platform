@@ -1,10 +1,11 @@
 import logging
+import secrets
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError
-from sqlalchemy import text
+from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
@@ -13,6 +14,9 @@ import models
 import schemas
 
 logger = logging.getLogger(__name__)
+
+INVITE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+INVITE_CODE_LENGTH = 8
 
 app = FastAPI(title="Renovation Platform API")
 
@@ -63,6 +67,63 @@ def get_current_user(
     return db_user
 
 
+def require_builder(current_user: models.User) -> None:
+    if current_user.role != models.UserRole.BUILDER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Действие доступно только бригадиру",
+        )
+
+
+def require_client(current_user: models.User) -> None:
+    if current_user.role != models.UserRole.CLIENT:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Действие доступно только заказчику",
+        )
+
+
+def generate_invite_code(db: Session) -> str:
+    for _ in range(10):
+        code = "".join(
+            secrets.choice(INVITE_CODE_ALPHABET) for _ in range(INVITE_CODE_LENGTH)
+        )
+        exists = (
+            db.query(models.Project)
+            .filter(models.Project.invite_code == code)
+            .first()
+        )
+        if exists is None:
+            return code
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Не удалось сгенерировать пригласительный код",
+    )
+
+
+def get_project_or_404(db: Session, project_id: int) -> models.Project:
+    project = db.get(models.Project, project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Проект не найден",
+        )
+    return project
+
+
+def get_owned_project(
+    db: Session, project_id: int, current_user: models.User
+) -> models.Project:
+    require_builder(current_user)
+    project = get_project_or_404(db, project_id)
+    if project.builder_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Только бригадир-владелец проекта может выполнить это действие",
+        )
+    return project
+
+
 @app.get("/")
 def read_root():
     return {"message": "Бэк работает"}
@@ -111,3 +172,133 @@ def login_user(user: schemas.UserLogin, db: Session = Depends(get_db)):
         "token_type": "bearer",
         "role": db_user.role.value,
     }
+
+
+@app.post(
+    "/projects",
+    response_model=schemas.ProjectResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project(
+    project: schemas.ProjectCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    require_builder(current_user)
+    new_project = models.Project(
+        title=project.title,
+        address=project.address,
+        area=project.area,
+        work_type=project.work_type,
+        start_date=project.start_date,
+        material_budget=project.material_budget,
+        status=models.ProjectStatus.ACTIVE,
+        builder_id=current_user.id,
+        invite_code=generate_invite_code(db),
+    )
+    db.add(new_project)
+    db.commit()
+    db.refresh(new_project)
+    return new_project
+
+
+@app.get("/projects", response_model=list[schemas.ProjectResponse])
+def list_projects(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    return (
+        db.query(models.Project)
+        .filter(
+            or_(
+                models.Project.builder_id == current_user.id,
+                models.Project.client_id == current_user.id,
+            )
+        )
+        .order_by(models.Project.id)
+        .all()
+    )
+
+
+@app.get("/projects/{project_id}", response_model=schemas.ProjectResponse)
+def get_project(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    project = get_project_or_404(db, project_id)
+    if current_user.id not in (project.builder_id, project.client_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Нет доступа к проекту",
+        )
+    return project
+
+
+@app.patch("/projects/{project_id}", response_model=schemas.ProjectResponse)
+def update_project(
+    project_id: int,
+    project_data: schemas.ProjectUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    project = get_owned_project(db, project_id, current_user)
+    updates = project_data.model_dump(exclude_unset=True, exclude_none=True)
+    for field, value in updates.items():
+        setattr(project, field, value)
+    db.commit()
+    db.refresh(project)
+    return project
+
+
+@app.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_project(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    project = get_owned_project(db, project_id, current_user)
+    db.delete(project)
+    db.commit()
+
+
+@app.post("/projects/{project_id}/invite", response_model=schemas.InviteCodeResponse)
+def regenerate_invite_code(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    project = get_owned_project(db, project_id, current_user)
+    project.invite_code = generate_invite_code(db)
+    db.commit()
+    db.refresh(project)
+    return {"invite_code": project.invite_code}
+
+
+@app.post("/invites/{code}/accept", response_model=schemas.ProjectResponse)
+def accept_invite(
+    code: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    require_client(current_user)
+    normalized_code = code.strip().upper()
+    project = (
+        db.query(models.Project)
+        .filter(models.Project.invite_code == normalized_code)
+        .first()
+    )
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Приглашение не найдено",
+        )
+    if project.client_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="У проекта уже есть заказчик",
+        )
+    project.client_id = current_user.id
+    db.commit()
+    db.refresh(project)
+    return project
